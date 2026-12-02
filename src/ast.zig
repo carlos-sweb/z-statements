@@ -6,7 +6,7 @@ pub const Statement = struct {
     data: StatementData,
 };
 
-pub const VariableKind = enum { @"var", let, @"const" };
+pub const VariableKind = enum { @"var", let, @"const", using, await_using };
 
 /// A plain BindingIdentifier.
 pub const BindingName = struct {

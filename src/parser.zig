@@ -64,6 +64,16 @@ pub const Parser = struct {
     arena: Allocator,
     loop_depth: u32 = 0,
     switch_depth: u32 = 0,
+    /// True inside a Block / FunctionBody / ClassStaticBlockBody where
+    /// `using` / `await using` declarations are grammatically allowed.
+    /// False at script top-level, directly inside switch CaseClause /
+    /// DefaultClause StatementLists, and in single-Statement positions
+    /// (`if`, `while`, `do-while`, `for` body, `with`, labelled).
+    using_allowed: bool = false,
+    /// True directly inside a ClassStaticBlockBody (not crossing nested
+    /// function/arrow boundaries), where `await` is disallowed as a
+    /// BindingIdentifier (ECMA-262 15.7.1).
+    await_binding_disallowed: bool = false,
     labels: std.ArrayList(LabelInfo) = .empty,
     statement_hooks: ?StatementHooks = null,
 
@@ -124,6 +134,10 @@ pub const Parser = struct {
             } else return ParseError.UnexpectedToken,
             .identifier => {
                 if (self.isLetKeyword()) return self.parseVariableStatement();
+                if (self.using_allowed) {
+                    if (try self.peekStartsUsingDeclaration(false)) return self.parseUsingStatement(.using);
+                    if (try self.peekStartsAwaitUsingDeclaration()) return self.parseUsingStatement(.await_using);
+                }
                 // `async function f() {}` as a declaration -- the hook
                 // consumes `async` itself, same no-advance contract as
                 // z-parser's expression-position handling.
@@ -162,6 +176,161 @@ pub const Parser = struct {
         const tok = self.expr_parser.current;
         if (tok.type != .identifier) return false;
         return std.mem.eql(u8, tok.owned_value orelse tok.lexeme, "of");
+    }
+
+    fn isUsingToken(tok: zlexer.Token) bool {
+        return tok.type == .identifier and tok.owned_value == null and std.mem.eql(u8, tok.lexeme, "using");
+    }
+
+    fn isAwaitToken(tok: zlexer.Token) bool {
+        return tok.type == .identifier and tok.owned_value == null and std.mem.eql(u8, tok.lexeme, "await");
+    }
+
+    /// Lookahead for `using [no LineTerminator here] BindingIdentifier`.
+    /// In a `for (...)` head, `for (using of ...)` is only a `using`
+    /// declaration when followed by `=` (`for (using of = null;;)`), whereas
+    /// `for (using of iterable)` / `for (using of of [0, 1, 2])` treats
+    /// `using` as an existing binding identifier.
+    fn peekStartsUsingDeclaration(self: *Parser, in_for_head: bool) ParseError!bool {
+        if (!isUsingToken(self.expr_parser.current)) return false;
+        const saved_pos = self.expr_parser.lexer.pos;
+        const saved_line = self.expr_parser.lexer.line;
+        const saved_column = self.expr_parser.lexer.column;
+        const saved_current = self.expr_parser.current;
+        defer {
+            self.expr_parser.lexer.pos = saved_pos;
+            self.expr_parser.lexer.line = saved_line;
+            self.expr_parser.lexer.column = saved_column;
+            self.expr_parser.current = saved_current;
+        }
+        try self.expr_parser.advance();
+        const tok1 = self.expr_parser.current;
+        if (tok1.had_line_terminator_before or tok1.type != .identifier) return false;
+        if (in_for_head) {
+            const name1 = tok1.owned_value orelse tok1.lexeme;
+            if (std.mem.eql(u8, name1, "of")) {
+                try self.expr_parser.advance();
+                return self.expr_parser.current.type == .punct_assign;
+            }
+        }
+        return true;
+    }
+
+    /// Lookahead for `await [no LineTerminator here] using [no LineTerminator here] BindingIdentifier`.
+    /// Only recognized when `expr_parser.await_allowed` is true (inside async functions/arrows/methods).
+    fn peekStartsAwaitUsingDeclaration(self: *Parser) ParseError!bool {
+        if (!self.expr_parser.await_allowed) return false;
+        if (!isAwaitToken(self.expr_parser.current)) return false;
+        const saved_pos = self.expr_parser.lexer.pos;
+        const saved_line = self.expr_parser.lexer.line;
+        const saved_column = self.expr_parser.lexer.column;
+        const saved_current = self.expr_parser.current;
+        defer {
+            self.expr_parser.lexer.pos = saved_pos;
+            self.expr_parser.lexer.line = saved_line;
+            self.expr_parser.lexer.column = saved_column;
+            self.expr_parser.current = saved_current;
+        }
+        try self.expr_parser.advance();
+        const tok1 = self.expr_parser.current;
+        if (tok1.had_line_terminator_before or !isUsingToken(tok1)) return false;
+        try self.expr_parser.advance();
+        const tok2 = self.expr_parser.current;
+        if (tok2.had_line_terminator_before or tok2.type != .identifier) return false;
+        return true;
+    }
+
+    fn parseSubStatement(self: *Parser) ParseError!*Statement {
+        const prev_using = self.using_allowed;
+        self.using_allowed = false;
+        defer self.using_allowed = prev_using;
+        return self.parseStatement();
+    }
+
+    fn parseUsingBindingPattern(self: *Parser) ParseError!*ast.BindingPattern {
+        const binding = try self.parseBindingName();
+        if (std.mem.eql(u8, binding.name, "let")) return ParseError.UnexpectedToken;
+        if ((self.await_binding_disallowed or self.expr_parser.await_allowed) and
+            std.mem.eql(u8, binding.name, "await"))
+        {
+            return ParseError.UnexpectedToken;
+        }
+        if (self.expr_parser.yield_allowed and std.mem.eql(u8, binding.name, "yield")) {
+            return ParseError.UnexpectedToken;
+        }
+        const pat = try self.arena.create(ast.BindingPattern);
+        pat.* = .{ .identifier = binding };
+        return pat;
+    }
+
+    fn patternContainsName(pat: *const ast.BindingPattern, name: []const u8) bool {
+        return switch (pat.*) {
+            .identifier => |id| std.mem.eql(u8, id.name, name),
+            .array => |arr| blk: {
+                for (arr.elements) |maybe_el| {
+                    if (maybe_el) |el| if (patternContainsName(el.pattern, name)) break :blk true;
+                }
+                if (arr.rest) |r| if (patternContainsName(r, name)) break :blk true;
+                break :blk false;
+            },
+            .object => |obj| blk: {
+                for (obj.properties) |p| {
+                    if (patternContainsName(p.value, name)) break :blk true;
+                }
+                if (obj.rest) |r| if (std.mem.eql(u8, r.name, name)) break :blk true;
+                break :blk false;
+            },
+        };
+    }
+
+    fn stmtDeclaresVar(stmt: *const Statement, name: []const u8) bool {
+        return switch (stmt.data) {
+            .variable => |v| blk: {
+                if (v.kind != .@"var") break :blk false;
+                for (v.declarators) |d| {
+                    if (patternContainsName(d.pattern, name)) break :blk true;
+                }
+                break :blk false;
+            },
+            .block => |stmts| blk: {
+                for (stmts) |s| if (stmtDeclaresVar(s, name)) break :blk true;
+                break :blk false;
+            },
+            .if_stmt => |i| stmtDeclaresVar(i.consequent, name) or (if (i.alternate) |alt| stmtDeclaresVar(alt, name) else false),
+            .while_stmt => |w| stmtDeclaresVar(w.body, name),
+            .do_while => |d| stmtDeclaresVar(d.body, name),
+            .for_stmt => |f| blk: {
+                switch (f.head) {
+                    .c_style => |cs| if (cs.init) |init_node| switch (init_node) {
+                        .decl => |d| if (d.kind == .@"var") {
+                            for (d.declarators) |decl| if (patternContainsName(decl.pattern, name)) break :blk true;
+                        },
+                        else => {},
+                    },
+                    .for_in => |fi| switch (fi.binding) {
+                        .declared => |d| if (d.kind == .@"var" and patternContainsName(d.pattern, name)) break :blk true,
+                        else => {},
+                    },
+                    .for_of => |fo| switch (fo.binding) {
+                        .declared => |d| if (d.kind == .@"var" and patternContainsName(d.pattern, name)) break :blk true,
+                        else => {},
+                    },
+                }
+                break :blk stmtDeclaresVar(f.body, name);
+            },
+            .try_stmt => |t| stmtDeclaresVar(t.block, name) or
+                (if (t.handler) |h| stmtDeclaresVar(h.body, name) else false) or
+                (if (t.finalizer) |fin| stmtDeclaresVar(fin, name) else false),
+            .switch_stmt => |s| blk: {
+                for (s.cases) |sc| {
+                    for (sc.consequent) |cs| if (stmtDeclaresVar(cs, name)) break :blk true;
+                }
+                break :blk false;
+            },
+            .labelled => |l| stmtDeclaresVar(l.body, name),
+            .with_stmt => |w| stmtDeclaresVar(w.body, name),
+            else => false,
+        };
     }
 
     fn currentStartsDeclaration(self: *Parser) bool {
@@ -398,6 +567,7 @@ pub const Parser = struct {
     }
 
     fn parseDeclaratorListFrom(self: *Parser, kind: ast.VariableKind, first_pattern: *ast.BindingPattern) ParseError![]const ast.Declarator {
+        const is_using = kind == .using or kind == .await_using;
         var declarators: std.ArrayList(ast.Declarator) = .empty;
         var pattern = first_pattern;
         while (true) {
@@ -405,15 +575,23 @@ pub const Parser = struct {
             if (self.expr_parser.current.type == .punct_assign) {
                 try self.expr_parser.advance();
                 init_expr = try self.expr_parser.parseAssignmentExpression();
-            } else if (kind == .@"const") {
+            } else if (kind == .@"const" or is_using) {
                 return ParseError.MissingConstInitializer;
             } else if (pattern.* != .identifier) {
                 return ParseError.MissingDestructuringInitializer;
             }
+            if (is_using) {
+                const name = pattern.identifier.name;
+                for (declarators.items) |prev| {
+                    if (std.mem.eql(u8, prev.pattern.identifier.name, name)) {
+                        return ParseError.UnexpectedToken;
+                    }
+                }
+            }
             try declarators.append(self.arena, .{ .pattern = pattern, .init = init_expr });
             if (self.expr_parser.current.type != .punct_comma) break;
             try self.expr_parser.advance();
-            pattern = try self.parseBindingPattern();
+            pattern = if (is_using) try self.parseUsingBindingPattern() else try self.parseBindingPattern();
         }
         return declarators.toOwnedSlice(self.arena);
     }
@@ -462,6 +640,9 @@ pub const Parser = struct {
     pub fn parseBlockStatement(self: *Parser) ParseError!*Statement {
         const start = self.expr_parser.current.start;
         _ = try self.expr_parser.expect(.punct_lbrace);
+        const prev_using = self.using_allowed;
+        self.using_allowed = true;
+        defer self.using_allowed = prev_using;
         var stmts: std.ArrayList(*Statement) = .empty;
         while (self.expr_parser.current.type != .punct_rbrace) {
             try stmts.append(self.arena, try self.parseStatement());
@@ -469,6 +650,20 @@ pub const Parser = struct {
         const end = self.expr_parser.current.end;
         try self.expr_parser.advance();
         return self.newStmt(start, end, .{ .block = try stmts.toOwnedSlice(self.arena) });
+    }
+
+    fn parseUsingStatement(self: *Parser, kind: ast.VariableKind) ParseError!*Statement {
+        const start = self.expr_parser.current.start;
+        try self.expr_parser.advance(); // consume 'using' or 'await'
+        if (kind == .await_using) {
+            try self.expr_parser.advance(); // consume 'using'
+        }
+        const first_pattern = try self.parseUsingBindingPattern();
+        const declarators = try self.parseDeclaratorListFrom(kind, first_pattern);
+        const last = declarators[declarators.len - 1];
+        const end = if (last.init) |e| e.end else last.pattern.identifier.end;
+        try self.consumeSemicolon();
+        return self.newStmt(start, end, .{ .variable = .{ .kind = kind, .declarators = declarators } });
     }
 
     fn parseVariableStatement(self: *Parser) ParseError!*Statement {
@@ -493,12 +688,12 @@ pub const Parser = struct {
         _ = try self.expr_parser.expect(.punct_lparen);
         const test_expr = try self.expr_parser.parseExpression();
         _ = try self.expr_parser.expect(.punct_rparen);
-        const consequent = try self.parseStatement();
+        const consequent = try self.parseSubStatement();
         var alternate: ?*Statement = null;
         var end = consequent.end;
         if (self.expr_parser.current.type == .keyword_else) {
             try self.expr_parser.advance();
-            const alt = try self.parseStatement();
+            const alt = try self.parseSubStatement();
             alternate = alt;
             end = alt.end;
         }
@@ -513,7 +708,7 @@ pub const Parser = struct {
         _ = try self.expr_parser.expect(.punct_rparen);
         self.loop_depth += 1;
         defer self.loop_depth -= 1;
-        const body = try self.parseStatement();
+        const body = try self.parseSubStatement();
         return self.newStmt(start, body.end, .{ .while_stmt = .{ .test_expr = test_expr, .body = body } });
     }
 
@@ -523,7 +718,7 @@ pub const Parser = struct {
         self.loop_depth += 1;
         const body = blk: {
             defer self.loop_depth -= 1;
-            break :blk try self.parseStatement();
+            break :blk try self.parseSubStatement();
         };
         _ = try self.expr_parser.expect(.keyword_while);
         _ = try self.expr_parser.expect(.punct_lparen);
@@ -575,11 +770,23 @@ pub const Parser = struct {
         _ = try self.expr_parser.expect(.punct_lparen);
 
         const head: ast.ForHead = blk: {
-            if (self.currentStartsDeclaration()) {
-                const kind = self.currentVariableKind();
-                try self.expr_parser.advance(); // consume var/const/let
-                const pattern = try self.parseBindingPattern();
+            const maybe_decl_kind: ?ast.VariableKind = if (self.currentStartsDeclaration())
+                self.currentVariableKind()
+            else if (try self.peekStartsUsingDeclaration(true))
+                .using
+            else if (try self.peekStartsAwaitUsingDeclaration())
+                .await_using
+            else
+                null;
+            if (maybe_decl_kind) |kind| {
+                const is_using = kind == .using or kind == .await_using;
+                try self.expr_parser.advance(); // consume var/const/let/using/await
+                if (kind == .await_using) {
+                    try self.expr_parser.advance(); // consume 'using'
+                }
+                const pattern = if (is_using) try self.parseUsingBindingPattern() else try self.parseBindingPattern();
                 if (self.expr_parser.current.type == .keyword_in) {
+                    if (is_using or is_await) return ParseError.UnexpectedToken;
                     try self.expr_parser.advance();
                     const object = try self.expr_parser.parseExpression();
                     break :blk .{ .for_in = .{ .binding = .{ .declared = .{ .kind = kind, .pattern = pattern } }, .object = object } };
@@ -589,6 +796,7 @@ pub const Parser = struct {
                     const iterable = try self.expr_parser.parseAssignmentExpression();
                     break :blk .{ .for_of = .{ .binding = .{ .declared = .{ .kind = kind, .pattern = pattern } }, .iterable = iterable, .is_await = is_await } };
                 }
+                if (is_await) return ParseError.UnexpectedToken;
                 // C-style: continue the declarator list from this binding.
                 // (The legacy Annex-B `for (var x = 0 in obj)` form is
                 // rejected here, not supported -- once `=` is consumed by
@@ -664,7 +872,27 @@ pub const Parser = struct {
         _ = try self.expr_parser.expect(.punct_rparen);
         self.loop_depth += 1;
         defer self.loop_depth -= 1;
-        const body = try self.parseStatement();
+        const body = try self.parseSubStatement();
+        // Early error (ECMA-262 14.7.4.1 / 14.7.5.1): BoundNames of a
+        // `using`/`await using` ForDeclaration / ForStatement head cannot
+        // also appear in VarDeclaredNames of the loop body.
+        switch (head) {
+            .for_of => |fo| switch (fo.binding) {
+                .declared => |d| if (d.kind == .using or d.kind == .await_using) {
+                    if (stmtDeclaresVar(body, d.pattern.identifier.name)) return ParseError.UnexpectedToken;
+                },
+                else => {},
+            },
+            .c_style => |cs| if (cs.init) |init_node| switch (init_node) {
+                .decl => |d| if (d.kind == .using or d.kind == .await_using) {
+                    for (d.declarators) |decl| {
+                        if (stmtDeclaresVar(body, decl.pattern.identifier.name)) return ParseError.UnexpectedToken;
+                    }
+                },
+                else => {},
+            },
+            .for_in => {},
+        }
         return self.newStmt(start, body.end, .{ .for_stmt = .{ .head = head, .body = body } });
     }
 
@@ -799,7 +1027,7 @@ pub const Parser = struct {
                 self.expr_parser.current.type != .keyword_default and
                 self.expr_parser.current.type != .punct_rbrace)
             {
-                try consequent.append(self.arena, try self.parseStatement());
+                try consequent.append(self.arena, try self.parseSubStatement());
             }
             try cases.append(self.arena, .{ .test_expr = test_expr, .consequent = try consequent.toOwnedSlice(self.arena) });
         }
@@ -821,7 +1049,7 @@ pub const Parser = struct {
         _ = try self.expr_parser.expect(.punct_lparen);
         const object = try self.expr_parser.parseExpression();
         _ = try self.expr_parser.expect(.punct_rparen);
-        const body = try self.parseStatement();
+        const body = try self.parseSubStatement();
         return self.newStmt(start, body.end, .{ .with_stmt = .{ .object = object, .body = body } });
     }
 
@@ -991,7 +1219,7 @@ pub const Parser = struct {
         const is_loop = try self.peekStartsLoop();
         try self.labels.append(self.arena, .{ .name = label, .is_loop = is_loop });
         defer _ = self.labels.pop();
-        const body = try self.parseStatement();
+        const body = try self.parseSubStatement();
         return self.newStmt(start, body.end, .{ .labelled = .{ .label = label, .body = body } });
     }
 };
