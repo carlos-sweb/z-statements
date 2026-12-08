@@ -197,3 +197,19 @@ test "object pattern accepts computed property keys with colon, rejects shorthan
     try helpers.expectParseError("const { [k] } = obj;", zstatements.ParseError.UnexpectedToken);
     try helpers.expectParseError("const { [k] = 1 } = obj;", zstatements.ParseError.UnexpectedToken);
 }
+
+test "object pattern accepts BigInt literal property keys" {
+    try helpers.parseAndCheck("let { 1n: a, 0x10n: b, 1_000n: c } = obj;", {}, struct {
+        fn check(_: void, stmt: *zstatements.Statement) !void {
+            const props = stmt.data.variable.declarators[0].pattern.object.properties;
+            try testing.expectEqual(@as(usize, 3), props.len);
+            try testing.expectEqualStrings("1", props[0].key);
+            try testing.expectEqualStrings("a", props[0].value.identifier.name);
+            try testing.expectEqualStrings("16", props[1].key);
+            try testing.expectEqualStrings("b", props[1].value.identifier.name);
+            try testing.expectEqualStrings("1000", props[2].key);
+            try testing.expectEqualStrings("c", props[2].value.identifier.name);
+        }
+    }.check);
+    try helpers.expectParseError("let { 1n } = obj;", zstatements.ParseError.UnexpectedToken);
+}

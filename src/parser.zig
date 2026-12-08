@@ -156,12 +156,13 @@ pub const Parser = struct {
                 // z-parser's expression-position handling.
                 if (self.statement_hooks) |h| {
                     const tok = self.expr_parser.current;
-                    if (std.mem.eql(u8, tok.owned_value orelse tok.lexeme, "async") and
-                        (try self.expr_parser.peekNextType()) == .keyword_function)
-                    {
-                        const start = tok.start;
-                        const result = try h.parseFunctionDeclaration(h.ctx, &self.expr_parser);
-                        return self.newStmt(start, result.end, .{ .function_declaration = result.node });
+                    if ((tok.end - tok.start) == 5 and std.mem.eql(u8, tok.lexeme, "async")) {
+                        const next_tok = try self.expr_parser.peekNextToken();
+                        if (next_tok.type == .keyword_function and !next_tok.had_line_terminator_before) {
+                            const start = tok.start;
+                            const result = try h.parseFunctionDeclaration(h.ctx, &self.expr_parser);
+                            return self.newStmt(start, result.end, .{ .function_declaration = result.node });
+                        }
                     }
                 }
                 if (try self.peekIsColon()) return self.parseLabelledStatement();
@@ -554,6 +555,7 @@ pub const Parser = struct {
                     const n = key_tok.numeric_value orelse return ParseError.UnexpectedToken;
                     break :blk_num try formatNumberKey(self.arena, n);
                 },
+                .bigint_literal => try zparser.formatBigIntKey(self.arena, key_tok.lexeme),
                 else => blk_kw: {
                     if (zlexer.keywordFromLexeme(key_tok.lexeme) == null) return ParseError.UnexpectedToken;
                     break :blk_kw key_tok.lexeme;
@@ -654,6 +656,13 @@ pub const Parser = struct {
     /// closing `}` -- `regexAllowedAfter`'s default (regex allowed) is
     /// correct here since a fresh statement position follows.
     pub fn parseBlockStatement(self: *Parser) ParseError!*Statement {
+        return self.parseBlockStatementWithContext(.regex_allowed);
+    }
+
+    /// Parses a `{ ... }` block and advances past the closing `}` using
+    /// `after_ctx` so expression-form bodies (function expressions) can
+    /// leave division allowed for a trailing `/` operator.
+    pub fn parseBlockStatementWithContext(self: *Parser, after_ctx: zlexer.LexContext) ParseError!*Statement {
         const start = self.expr_parser.current.start;
         _ = try self.expr_parser.expect(.punct_lbrace);
         const prev_using = self.using_allowed;
@@ -664,7 +673,7 @@ pub const Parser = struct {
             try stmts.append(self.arena, try self.parseStatement());
         }
         const end = self.expr_parser.current.end;
-        try self.expr_parser.advance();
+        try self.expr_parser.advanceWithContext(after_ctx);
         return self.newStmt(start, end, .{ .block = try stmts.toOwnedSlice(self.arena) });
     }
 
