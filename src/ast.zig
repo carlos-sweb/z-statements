@@ -94,6 +94,13 @@ pub const ForHead = union(enum) {
     for_of: struct { binding: ForBinding, iterable: *zparser.Node, is_await: bool = false },
 };
 
+pub const ImportPhase = enum { evaluation, defer_phase, source };
+
+pub const ImportAttribute = struct {
+    key: []const u8,
+    value: []const u8,
+};
+
 pub const ImportSpecifier = struct {
     /// The name in the source module (`{ a as b }` -> "a").
     imported: []const u8,
@@ -102,13 +109,15 @@ pub const ImportSpecifier = struct {
 };
 
 pub const ImportDecl = struct {
-    /// `import X from '...'`.
+    /// `import X from '...'` (or `import source X from '...'` when `phase == .source`).
     default_local: ?[]const u8,
-    /// `import * as ns from '...'`.
+    /// `import * as ns from '...'` (or `import defer * as ns from '...'` when `phase == .defer_phase`).
     namespace_local: ?[]const u8,
     /// `import { a, b as c } from '...'`.
     named: []const ImportSpecifier,
     source: []const u8,
+    phase: ImportPhase = .evaluation,
+    attributes: []const ImportAttribute = &.{},
 };
 
 pub const ExportSpecifier = struct {
@@ -123,13 +132,21 @@ pub const ExportDecl = union(enum) {
     /// `export const x = 1;` / `export function f() {}` / `export class C {}`.
     declaration: *Statement,
     /// `export { a, b as c }` with an optional `from '...'` (re-export).
-    named: struct { specifiers: []const ExportSpecifier, source: ?[]const u8 },
+    named: struct {
+        specifiers: []const ExportSpecifier,
+        source: ?[]const u8,
+        attributes: []const ImportAttribute = &.{},
+    },
     /// `export default AssignmentExpression`. `export default function
     /// () {}` lands here as a function *expression* (anonymous is legal;
     /// minor divergence: it isn't hoisted like the real declaration form).
     default: *zparser.Node,
     /// `export * from '...'` or `export * as ns from '...'`.
-    all: struct { source: []const u8, alias: ?[]const u8 = null },
+    all: struct {
+        source: []const u8,
+        alias: ?[]const u8 = null,
+        attributes: []const ImportAttribute = &.{},
+    },
 };
 
 pub const StatementData = union(enum) {

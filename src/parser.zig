@@ -1120,10 +1120,53 @@ pub const Parser = struct {
         return tok.type == .identifier and std.mem.eql(u8, tok.owned_value orelse tok.lexeme, lexeme);
     }
 
-    /// `import 'm'` | `import d[, {…}|, * as ns] from 'm'` |
-    /// `import {…} from 'm'` | `import * as ns from 'm'`. Accepted at any
-    /// statement position (permissive); the interpreter enforces
-    /// module-top-level-only.
+    fn currentIsRawIdentifier(self: *Parser, lexeme: []const u8) bool {
+        const tok = self.expr_parser.current;
+        return tok.type == .identifier and (tok.end - tok.start) == lexeme.len and std.mem.eql(u8, tok.lexeme, lexeme);
+    }
+
+    /// Optional `[no LineTerminator here] with { key: 'val', ... }` clause
+    /// (ECMA-262 16.2.2 Import Attributes). Rejects duplicate attribute keys.
+    fn parseWithClause(self: *Parser) ParseError![]const ast.ImportAttribute {
+        if (self.expr_parser.current.type != .keyword_with or self.expr_parser.current.had_line_terminator_before) {
+            return &.{};
+        }
+        try self.expr_parser.advance(); // 'with'
+        _ = try self.expr_parser.expect(.punct_lbrace);
+        var attrs: std.ArrayList(ast.ImportAttribute) = .empty;
+        while (self.expr_parser.current.type != .punct_rbrace) {
+            const ktok = self.expr_parser.current;
+            const key: []const u8 = if (ktok.type == .string_literal) blk: {
+                const v = ktok.owned_value orelse ktok.lexeme[1 .. ktok.lexeme.len - 1];
+                try self.expr_parser.advance();
+                break :blk v;
+            } else if (ktok.type == .identifier) blk: {
+                const v = ktok.owned_value orelse ktok.lexeme;
+                try self.expr_parser.advance();
+                break :blk v;
+            } else if (zlexer.keywordFromLexeme(ktok.lexeme) != null) blk: {
+                try self.expr_parser.advance();
+                break :blk ktok.lexeme;
+            } else return ParseError.UnexpectedToken;
+
+            for (attrs.items) |existing| {
+                if (std.mem.eql(u8, existing.key, key)) return ParseError.UnexpectedToken;
+            }
+            _ = try self.expr_parser.expect(.punct_colon);
+            const val = try self.parseModuleSource();
+            try attrs.append(self.arena, .{ .key = key, .value = val });
+            if (self.expr_parser.current.type != .punct_rbrace) {
+                _ = try self.expr_parser.expect(.punct_comma);
+            }
+        }
+        try self.expr_parser.advance(); // '}'
+        return attrs.toOwnedSlice(self.arena);
+    }
+
+    /// `import 'm' [with {}]` | `import d[, {…}|, * as ns] from 'm' [with {}]` |
+    /// `import {…} from 'm' [with {}]` | `import * as ns from 'm' [with {}]` |
+    /// `import defer * as ns from 'm' [with {}]` |
+    /// `import source x from 'm' [with {}]`.
     fn parseImportDeclaration(self: *Parser) ParseError!*Statement {
         const start = self.expr_parser.current.start;
         try self.expr_parser.advance(); // 'import'
@@ -1131,34 +1174,80 @@ pub const Parser = struct {
         // Side-effect-only form.
         if (self.expr_parser.current.type == .string_literal) {
             const source = try self.parseModuleSource();
+            const attributes = try self.parseWithClause();
             try self.consumeSemicolon();
             return self.newStmt(start, self.expr_parser.current.start, .{ .import_decl = .{
                 .default_local = null,
                 .namespace_local = null,
                 .named = &.{},
                 .source = source,
+                .attributes = attributes,
             } });
         }
 
+        // `import defer * as ns from '...' [with {...}]` (deferred phase).
+        if (self.currentIsRawIdentifier("defer") and (try self.expr_parser.peekNextType()) == .punct_star) {
+            try self.expr_parser.advance(); // 'defer'
+            try self.expr_parser.advance(); // '*'
+            if (!self.currentIsIdentifier("as")) return ParseError.UnexpectedToken;
+            try self.expr_parser.advance();
+            const namespace_local = (try self.parseBindingName()).name;
+            if (!self.currentIsIdentifier("from")) return ParseError.UnexpectedToken;
+            try self.expr_parser.advance();
+            const source = try self.parseModuleSource();
+            const attributes = try self.parseWithClause();
+            try self.consumeSemicolon();
+            return self.newStmt(start, self.expr_parser.current.start, .{ .import_decl = .{
+                .default_local = null,
+                .namespace_local = namespace_local,
+                .named = &.{},
+                .source = source,
+                .phase = .defer_phase,
+                .attributes = attributes,
+            } });
+        }
+
+        // `import source <BindingIdentifier> from '...' [with {...}]` (source phase).
+        // Disambiguate from `import source from '...'` (default binding named "source").
         var default_local: ?[]const u8 = null;
         var namespace_local: ?[]const u8 = null;
         var has_named = false;
         var had_comma = false;
         var named: std.ArrayList(ast.ImportSpecifier) = .empty;
 
-        if (self.expr_parser.current.type == .identifier) {
+        if (self.currentIsRawIdentifier("source") and (try self.expr_parser.peekNextType()) == .identifier) {
+            try self.expr_parser.advance(); // 'source'
+            if (self.currentIsIdentifier("from") and (try self.expr_parser.peekNextType()) == .string_literal) {
+                default_local = "source";
+            } else {
+                const binding = (try self.parseBindingName()).name;
+                if (!self.currentIsIdentifier("from")) return ParseError.UnexpectedToken;
+                try self.expr_parser.advance();
+                const source = try self.parseModuleSource();
+                const attributes = try self.parseWithClause();
+                try self.consumeSemicolon();
+                return self.newStmt(start, self.expr_parser.current.start, .{ .import_decl = .{
+                    .default_local = binding,
+                    .namespace_local = null,
+                    .named = &.{},
+                    .source = source,
+                    .phase = .source,
+                    .attributes = attributes,
+                } });
+            }
+        } else if (self.expr_parser.current.type == .identifier) {
             default_local = (try self.parseBindingName()).name;
             if (self.expr_parser.current.type == .punct_comma) {
                 try self.expr_parser.advance();
                 had_comma = true;
             }
         }
-        if (self.expr_parser.current.type == .punct_star) {
+        if ((default_local == null or had_comma) and self.expr_parser.current.type == .punct_star) {
             try self.expr_parser.advance();
             if (!self.currentIsIdentifier("as")) return ParseError.UnexpectedToken;
             try self.expr_parser.advance();
             namespace_local = (try self.parseBindingName()).name;
-        } else if (self.expr_parser.current.type == .punct_lbrace) {
+        } else if ((default_local == null or had_comma) and self.expr_parser.current.type == .punct_lbrace) {
             has_named = true;
             try self.expr_parser.advance();
             while (self.expr_parser.current.type != .punct_rbrace) {
@@ -1184,17 +1273,19 @@ pub const Parser = struct {
         if (!self.currentIsIdentifier("from")) return ParseError.UnexpectedToken;
         try self.expr_parser.advance();
         const source = try self.parseModuleSource();
+        const attributes = try self.parseWithClause();
         try self.consumeSemicolon();
         return self.newStmt(start, self.expr_parser.current.start, .{ .import_decl = .{
             .default_local = default_local,
             .namespace_local = namespace_local,
             .named = try named.toOwnedSlice(self.arena),
             .source = source,
+            .attributes = attributes,
         } });
     }
 
-    /// `export <declaration>` | `export { a as b } [from 'm']` |
-    /// `export default expr` | `export * [as ns] from 'm'`.
+    /// `export <declaration>` | `export { a as b } [from 'm' [with {}]]` |
+    /// `export default expr` | `export * [as ns] from 'm' [with {}]`.
     fn parseExportDeclaration(self: *Parser) ParseError!*Statement {
         const start = self.expr_parser.current.start;
         try self.expr_parser.advance(); // 'export'
@@ -1209,8 +1300,11 @@ pub const Parser = struct {
             if (!self.currentIsIdentifier("from")) return ParseError.UnexpectedToken;
             try self.expr_parser.advance();
             const source = try self.parseModuleSource();
+            const attributes = try self.parseWithClause();
             try self.consumeSemicolon();
-            return self.newStmt(start, self.expr_parser.current.start, .{ .export_decl = .{ .all = .{ .source = source, .alias = alias } } });
+            return self.newStmt(start, self.expr_parser.current.start, .{ .export_decl = .{
+                .all = .{ .source = source, .alias = alias, .attributes = attributes },
+            } });
         }
 
         if (self.expr_parser.current.type == .keyword_default) {
@@ -1242,21 +1336,36 @@ pub const Parser = struct {
             }
             try self.expr_parser.advance(); // '}'
             var source: ?[]const u8 = null;
+            var attributes: []const ast.ImportAttribute = &.{};
             if (self.currentIsIdentifier("from")) {
                 try self.expr_parser.advance();
                 source = try self.parseModuleSource();
+                attributes = try self.parseWithClause();
             } else if (any_local_is_string) {
                 return ParseError.UnexpectedToken;
             }
             try self.consumeSemicolon();
             return self.newStmt(start, self.expr_parser.current.start, .{ .export_decl = .{
-                .named = .{ .specifiers = try specifiers.toOwnedSlice(self.arena), .source = source },
+                .named = .{ .specifiers = try specifiers.toOwnedSlice(self.arena), .source = source, .attributes = attributes },
             } });
         }
 
-        // `export <declaration>` -- delegate; var/let/const/function/
-        // class/async-function all route through parseStatement.
+        // `export <declaration>` -- only VariableStatement, LexicalDeclaration,
+        // FunctionDeclaration, AsyncFunctionDeclaration, or ClassDeclaration.
+        const tok = self.expr_parser.current;
+        const is_valid_decl_start = tok.type == .keyword_var or
+            tok.type == .keyword_const or
+            tok.type == .keyword_function or
+            tok.type == .keyword_class or
+            self.currentIsIdentifier("let") or
+            self.currentIsIdentifier("async") or
+            self.currentIsIdentifier("using") or
+            self.currentIsIdentifier("await");
+        if (!is_valid_decl_start) return ParseError.UnexpectedToken;
         const decl = try self.parseStatement();
+        if (decl.data != .variable and decl.data != .function_declaration and decl.data != .class_declaration) {
+            return ParseError.UnexpectedToken;
+        }
         return self.newStmt(start, decl.end, .{ .export_decl = .{ .declaration = decl } });
     }
 

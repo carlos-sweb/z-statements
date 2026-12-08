@@ -1,6 +1,6 @@
 .{
     .name = .zstatements,
-    .version = "0.2.12",
+    .version = "0.2.13",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0x362813bebf11f913,
     .description = "ECMAScript statements/declarations parser (ECMA-262 section 14) in Zig",
@@ -13,8 +13,8 @@
     },
     .dependencies = .{
         .zparser = .{
-            .url = "https://github.com/carlos-sweb/z-parser/archive/refs/tags/v0.1.11.tar.gz",
-            .hash = "zparser-0.1.11-uX9ppohzAQCg0ZbdiZsWrBPK-HFuZ-cxqJ7-GOVOod8c",
+            .url = "https://github.com/carlos-sweb/z-parser/archive/refs/tags/v0.1.12.tar.gz",
+            .hash = "zparser-0.1.12-uX9ppnl3AQA3rO6yN9FAytXswNk8ATdxsdse1isZEPWI",
         },
     },
 }

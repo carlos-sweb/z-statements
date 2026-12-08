@@ -205,3 +205,50 @@ test "module mode enables top-level await and rejects await bindings" {
     p_ok2.setModuleMode(true);
     _ = try p_ok2.parseProgram();
 }
+
+test "M4 static import attributes, import defer, and import source" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var p = try zstatements.Parser.init(alloc,
+        \\import j from './a.json' with { type: 'json', };
+        \\import './b.js' with {};
+        \\export * from './c.js' with { "type": "text" };
+        \\export { x } from './d.js' with { type: 'json' };
+        \\import defer * as ns from './e.js' with {};
+        \\import defer from './f.js';
+        \\import source mod from './g.js';
+        \\import source from from './h.js';
+        \\import source from './i.js';
+        \\import
+        \\source
+        \\y from './j.js';
+    );
+    p.setModuleMode(true);
+    const stmts = try p.parseProgram();
+    try testing.expectEqual(@as(usize, 10), stmts.len);
+    try testing.expectEqual(@as(usize, 1), stmts[0].data.import_decl.attributes.len);
+    try testing.expectEqualStrings("type", stmts[0].data.import_decl.attributes[0].key);
+    try testing.expectEqualStrings("json", stmts[0].data.import_decl.attributes[0].value);
+    try testing.expectEqual(@as(usize, 0), stmts[1].data.import_decl.attributes.len);
+    try testing.expectEqualStrings("text", stmts[2].data.export_decl.all.attributes[0].value);
+    try testing.expectEqualStrings("json", stmts[3].data.export_decl.named.attributes[0].value);
+    try testing.expectEqual(zstatements.ImportPhase.defer_phase, stmts[4].data.import_decl.phase);
+    try testing.expectEqualStrings("ns", stmts[4].data.import_decl.namespace_local.?);
+    try testing.expectEqual(zstatements.ImportPhase.evaluation, stmts[5].data.import_decl.phase);
+    try testing.expectEqualStrings("defer", stmts[5].data.import_decl.default_local.?);
+    try testing.expectEqual(zstatements.ImportPhase.source, stmts[6].data.import_decl.phase);
+    try testing.expectEqualStrings("mod", stmts[6].data.import_decl.default_local.?);
+    try testing.expectEqual(zstatements.ImportPhase.source, stmts[7].data.import_decl.phase);
+    try testing.expectEqualStrings("from", stmts[7].data.import_decl.default_local.?);
+    try testing.expectEqual(zstatements.ImportPhase.evaluation, stmts[8].data.import_decl.phase);
+    try testing.expectEqualStrings("source", stmts[8].data.import_decl.default_local.?);
+    try testing.expectEqual(zstatements.ImportPhase.source, stmts[9].data.import_decl.phase);
+    try testing.expectEqualStrings("y", stmts[9].data.import_decl.default_local.?);
+
+    try helpers.expectParseError("import x from './a.js' with { type: 'json', type: 'text' };", zstatements.ParseError.UnexpectedToken);
+    try helpers.expectParseError("import defer x from './a.js';", zstatements.ParseError.UnexpectedToken);
+    try helpers.expectParseError("import defer { x } from './a.js';", zstatements.ParseError.UnexpectedToken);
+    try helpers.expectParseError("export defer * as ns from './a.js';", zstatements.ParseError.UnexpectedToken);
+}
