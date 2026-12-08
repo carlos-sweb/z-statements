@@ -127,3 +127,48 @@ test "export default class/function does not require a trailing semicolon" {
         try testing.expectEqual(c.second_tag, std.meta.activeTag(stmts[1].data));
     }
 }
+
+test "ES2020/ES2022 module syntax: empty import, export * as ns, string export names, import.meta" {
+    try helpers.parseAndCheck("import {} from './m.js';", {}, struct {
+        fn check(_: void, stmt: *zstatements.Statement) !void {
+            try testing.expectEqualStrings("./m.js", stmt.data.import_decl.source);
+            try testing.expectEqual(@as(usize, 0), stmt.data.import_decl.named.len);
+        }
+    }.check);
+    try helpers.parseAndCheck("export * as ns from './m.js';", {}, struct {
+        fn check(_: void, stmt: *zstatements.Statement) !void {
+            try testing.expectEqualStrings("./m.js", stmt.data.export_decl.all.source);
+            try testing.expectEqualStrings("ns", stmt.data.export_decl.all.alias.?);
+        }
+    }.check);
+    try helpers.parseAndCheck("export * as \"All\" from './m.js';", {}, struct {
+        fn check(_: void, stmt: *zstatements.Statement) !void {
+            try testing.expectEqualStrings("All", stmt.data.export_decl.all.alias.?);
+        }
+    }.check);
+    try helpers.parseAndCheck("import { \"a b\" as x } from './m.js';", {}, struct {
+        fn check(_: void, stmt: *zstatements.Statement) !void {
+            try testing.expectEqualStrings("a b", stmt.data.import_decl.named[0].imported);
+            try testing.expectEqualStrings("x", stmt.data.import_decl.named[0].local);
+        }
+    }.check);
+    try helpers.parseAndCheck("export { \"a\" as \"b\" } from './m.js';", {}, struct {
+        fn check(_: void, stmt: *zstatements.Statement) !void {
+            const spec = stmt.data.export_decl.named.specifiers[0];
+            try testing.expectEqualStrings("a", spec.local);
+            try testing.expectEqualStrings("b", spec.exported);
+        }
+    }.check);
+    try helpers.expectParseError("import { \"a\" } from './m.js';", zstatements.ParseError.UnexpectedToken);
+    try helpers.expectParseError("export { \"a\" };", zstatements.ParseError.UnexpectedToken);
+    try helpers.expectParseError("import a, from './m.js';", zstatements.ParseError.UnexpectedToken);
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var p = try zstatements.Parser.init(arena.allocator(), "import.meta;");
+    p.setModuleMode(true);
+    const stmts = try p.parseProgram();
+    try testing.expectEqual(@as(usize, 1), stmts.len);
+    try testing.expect(stmts[0].data == .expr_stmt);
+    try testing.expect(stmts[0].data.expr_stmt.data == .import_meta);
+}

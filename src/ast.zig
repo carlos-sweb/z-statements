@@ -128,8 +128,8 @@ pub const ExportDecl = union(enum) {
     /// () {}` lands here as a function *expression* (anonymous is legal;
     /// minor divergence: it isn't hoisted like the real declaration form).
     default: *zparser.Node,
-    /// `export * from '...'`.
-    all: struct { source: []const u8 },
+    /// `export * from '...'` or `export * as ns from '...'`.
+    all: struct { source: []const u8, alias: ?[]const u8 = null },
 };
 
 pub const StatementData = union(enum) {
