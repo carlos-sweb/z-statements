@@ -132,7 +132,7 @@ pub const Parser = struct {
             } else return ParseError.UnexpectedToken,
             .keyword_import => {
                 const next = try self.expr_parser.peekNextType();
-                if (next == .punct_dot) {
+                if (next == .punct_dot or next == .punct_lparen) {
                     return self.parseExpressionStatement();
                 }
                 return self.parseImportDeclaration();

@@ -172,3 +172,13 @@ test "ES2020/ES2022 module syntax: empty import, export * as ns, string export n
     try testing.expect(stmts[0].data == .expr_stmt);
     try testing.expect(stmts[0].data.expr_stmt.data == .import_meta);
 }
+
+test "dynamic import() statement dispatches as ExpressionStatement" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var p = try zstatements.Parser.init(arena.allocator(), "import('./a.js');");
+    const stmts = try p.parseProgram();
+    try testing.expectEqual(@as(usize, 1), stmts.len);
+    try testing.expect(stmts[0].data == .expr_stmt);
+    try testing.expect(stmts[0].data.expr_stmt.data == .import_call);
+}
