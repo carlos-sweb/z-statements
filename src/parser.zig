@@ -95,6 +95,8 @@ pub const Parser = struct {
 
     pub fn setModuleMode(self: *Parser, is_module: bool) void {
         self.expr_parser.import_meta_allowed = is_module;
+        self.expr_parser.await_allowed = is_module;
+        self.await_binding_disallowed = is_module;
         self.using_allowed = is_module;
     }
 
@@ -446,6 +448,9 @@ pub const Parser = struct {
         const tok = self.expr_parser.current;
         if (tok.type != .identifier) return ParseError.UnexpectedToken;
         const name = tok.owned_value orelse tok.lexeme;
+        if ((self.await_binding_disallowed or self.expr_parser.await_allowed) and std.mem.eql(u8, name, "await")) {
+            return ParseError.UnexpectedToken;
+        }
         try self.expr_parser.advance();
         return .{ .name = name, .start = tok.start, .end = tok.end };
     }
@@ -1162,7 +1167,7 @@ pub const Parser = struct {
                 if (self.currentIsIdentifier("as")) {
                     try self.expr_parser.advance();
                     local = (try self.parseBindingName()).name;
-                } else if (imp_name.is_string) {
+                } else if (imp_name.is_string or ((self.await_binding_disallowed or self.expr_parser.await_allowed) and std.mem.eql(u8, local, "await"))) {
                     return ParseError.UnexpectedToken;
                 }
                 try named.append(self.arena, .{ .imported = imp_name.name, .local = local });

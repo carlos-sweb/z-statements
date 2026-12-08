@@ -182,3 +182,26 @@ test "dynamic import() statement dispatches as ExpressionStatement" {
     try testing.expect(stmts[0].data == .expr_stmt);
     try testing.expect(stmts[0].data.expr_stmt.data == .import_call);
 }
+
+test "module mode enables top-level await and rejects await bindings" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var p_ok = try zstatements.Parser.init(alloc, "const x = await 1; for await (const y of z) {}");
+    p_ok.setModuleMode(true);
+    const stmts = try p_ok.parseProgram();
+    try testing.expectEqual(@as(usize, 2), stmts.len);
+
+    var p_bad1 = try zstatements.Parser.init(alloc, "let await = 1;");
+    p_bad1.setModuleMode(true);
+    try testing.expectError(zstatements.ParseError.UnexpectedToken, p_bad1.parseProgram());
+
+    var p_bad2 = try zstatements.Parser.init(alloc, "import { await } from './a.js';");
+    p_bad2.setModuleMode(true);
+    try testing.expectError(zstatements.ParseError.UnexpectedToken, p_bad2.parseProgram());
+
+    var p_ok2 = try zstatements.Parser.init(alloc, "import { await as x } from './a.js';");
+    p_ok2.setModuleMode(true);
+    _ = try p_ok2.parseProgram();
+}
