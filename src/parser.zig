@@ -140,7 +140,7 @@ pub const Parser = struct {
                 return self.parseImportDeclaration();
             },
             .keyword_export => return self.parseExportDeclaration(),
-            .keyword_class => if (self.statement_hooks) |h| {
+            .keyword_class, .punct_at => if (self.statement_hooks) |h| {
                 const start = self.expr_parser.current.start;
                 const result = try h.parseClassDeclaration(h.ctx, &self.expr_parser);
                 return self.newStmt(start, result.end, .{ .class_declaration = result.node });
@@ -1366,6 +1366,7 @@ pub const Parser = struct {
             tok.type == .keyword_const or
             tok.type == .keyword_function or
             tok.type == .keyword_class or
+            tok.type == .punct_at or
             self.currentIsIdentifier("let") or
             self.currentIsIdentifier("async") or
             self.currentIsIdentifier("using") or
